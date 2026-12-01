@@ -567,6 +567,41 @@ begin
   end;
 end;
 
+{ The tokens with each comma's comments (col, -- note) before the comma:
+  where a comment sits next to its comma doesn't change what the SQL says,
+  and leading commas move it (col -- note / , next). }
+function CommentsBeforeCommas(const T: TpgnToks): TpgnToks;
+var
+  I, J, N: Integer;
+begin
+  Result := nil;
+  SetLength(Result, Length(T));
+  N := 0;
+  I := 0;
+  while I <= High(T) do
+  begin
+    if (T[I].Kind = tkSymbol) and (T[I].Text = ',') then
+    begin
+      J := I + 1;
+      while (J <= High(T)) and IsComment(T[J]) do
+      begin
+        Result[N] := T[J];
+        Inc(N);
+        Inc(J);
+      end;
+      Result[N] := T[I];
+      Inc(N);
+      I := J;
+    end
+    else
+    begin
+      Result[N] := T[I];
+      Inc(N);
+      Inc(I);
+    end;
+  end;
+end;
+
 function SameMeaning(const A, B: string; ADialect: TpgnDialect; AIgnoreComments: Boolean;
   out AWhere: Integer): Boolean;
 var
@@ -582,8 +617,8 @@ var
   end;
 
 begin
-  TA := Tokenize(A, ADialect);
-  TB := Tokenize(B, ADialect);
+  TA := CommentsBeforeCommas(Tokenize(A, ADialect));
+  TB := CommentsBeforeCommas(Tokenize(B, ADialect));
   I := 0;
   J := 0;
   AWhere := 0;
@@ -697,6 +732,20 @@ begin
   else if (ACur.Kind = tkSymbol) and (ACur.Text = '%') and (APrev.Kind = tkWord) then
   begin
     Result := True;   // modulo; %TYPE is handled by the caller
+  end
+  // PostgreSQL arrays: array['a', 'b'], tags[1], grid[1][2]
+  else if (ACur.Kind = tkSymbol) and (ACur.Text = ']') then
+  begin
+    Result := False;
+  end
+  else if (APrev.Kind = tkSymbol) and (APrev.Text = '[') then
+  begin
+    Result := False;
+  end
+  else if (ACur.Kind = tkSymbol) and (ACur.Text = '[') and ((APrev.Kind in [tkWord, tkQuoted]) or
+    ((APrev.Kind = tkSymbol) and ((APrev.Text = ')') or (APrev.Text = ']')))) then
+  begin
+    Result := False;
   end;
 end;
 
@@ -1381,7 +1430,16 @@ begin
     Put(T[AIdx].Text, True);
     if T[AIdx].Kind = tkLineComment then
     begin
-      ForceNL := True;
+      if Q.Active and (Depth = Q.Depth) and (PrevIdx >= 0) and (U(PrevIdx) = ',') and
+        ((Q.Clause = 'SELECT') or (Q.Clause = 'FROM') or (Q.Clause = 'SET')) then
+      begin
+        // a packed list goes on at the items' column, not the line's
+        NL(ItemCol);
+      end
+      else
+      begin
+        ForceNL := True;
+      end;
     end;
   end;
 end;
@@ -2065,13 +2123,29 @@ begin
       if ((Q.Clause = 'SELECT') and Q.OnePerLine) or (Q.Clause = 'FROM') or (Q.Clause = 'SET') or
         (Q.Clause = 'WITH') then
       begin
+        // a comment after the comma, on the same line, belongs to the item
+        // before it (col, -- note): it stays on that item's line
+        F := I + 1;
+        while (F <= High(T)) and IsComment(T[F]) and (T[F].NLBefore = 0) do
+        begin
+          Inc(F);
+        end;
         if Q.Clause = 'WITH' then
         begin
           EmitTok(I);
+          for J := I + 1 to F - 1 do
+          begin
+            Put(T[J].Text, True);
+          end;
           NL(Q.Base);
         end
         else if Opt.LeadingCommas then
         begin
+          // the comment ends the item's line; the comma starts the next one
+          for J := I + 1 to F - 1 do
+          begin
+            Put(T[J].Text, True);
+          end;
           NL(ItemCol);
           Put(',', False);
           PrevIdx := I;
@@ -2080,9 +2154,13 @@ begin
         else
         begin
           EmitTok(I);
+          for J := I + 1 to F - 1 do
+          begin
+            Put(T[J].Text, True);
+          end;
           NL(ItemCol);
         end;
-        Inc(I);
+        I := F;
         Continue;
       end;
     end;

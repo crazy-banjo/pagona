@@ -49,7 +49,7 @@ type
     // flags
     cfListagg, cfTruncDate, cfAddMonths, cfMonthsBetween, cfLastDay, cfNextDay, cfDateMath,
     cfMinus, cfDual, cfSequence, cfConnectBy, cfRegexp, cfRegexpReplace, cfToChar, cfRownum,
-    cfRowid, cfSysContext, cfInstr, cfSubstr, cfNvlTypes, cfFunctions, cfPlsql);
+    cfRowid, cfSysContext, cfInstr, cfSubstr, cfNvlTypes, cfRecursiveWith, cfFunctions, cfPlsql);
   TpgnConvRules = set of TpgnConvRule;
   TpgnConvGroup = (cgSame, cgChanges, cgPgOnly, cgFlag);
   TpgnRuleCounts = array[TpgnConvRule] of Integer;
@@ -226,6 +226,11 @@ begin
         SetR('COALESCE(x, '''') in || concatenation', cgChanges, 'Oracle skips a NULL in a || b; ' +
           'PostgreSQL makes the whole string NULL. Columns and text functions are wrapped (not columns ' +
           'named like numbers or dates); a number wrapped this way fails on Oracle too: Run Both shows it.');
+      end;
+    cfRecursiveWith:
+      begin
+        SetR('Mark recursive WITH', cgFlag, 'A WITH query that reads from itself: PostgreSQL needs ' +
+          'WITH RECURSIVE, a word Oracle 19c doesn''t take.');
       end;
     cfListagg:
       begin
@@ -593,6 +598,8 @@ type
     function ArgKind(const AArg: TArg): Char;
     function NvlMixed(I: Integer): Boolean;
     function EndIncl(K: Integer): Integer;
+    function PgDayOf(A, B: Integer): string;
+    function RecursiveWithAt(I: Integer): Boolean;
     function IsNamePart(I: Integer): Boolean;
     function PartName(I: Integer): string;
     function ClauseOf(I: Integer): string;
@@ -903,6 +910,15 @@ begin
     (AUp = 'TO_CHAR') or (AUp = 'SUBSTRING') or (AUp = 'TRANSLATE');
 end;
 
+{ Built-in functions that give a number whatever they're given. (TRUNC,
+  MAX, MIN and NVL follow their argument, so they're not here.) }
+function IsNumberFunction(const AUp: string): Boolean;
+begin
+  Result := Pos(';' + AUp + ';', ';LENGTH;LENGTHB;COUNT;SUM;AVG;ROUND;FLOOR;CEIL;ABS;MOD;SIGN;POWER;SQRT;' +
+    'EXP;LN;LOG;INSTR;TO_NUMBER;MONTHS_BETWEEN;ASCII;BITAND;REGEXP_COUNT;REGEXP_INSTR;ROW_NUMBER;RANK;' +
+    'DENSE_RANK;NTILE;STDDEV;VARIANCE;MEDIAN;') > 0;
+end;
+
 function TStmt.IsDateLike(A, B: Integer): Boolean;
 var
   W: string;
@@ -1019,14 +1035,20 @@ begin
   begin
     Exit;
   end;
-  if (U(Pv(I)) = '.') and IsWord(Pv(Pv(I))) then
+  if (U(Pv(I)) = '.') and IsNamePart(Pv(Pv(I))) then
   begin
-    K := OperandStart(I);
+    // the name's parts, quoted ones too ("SALES".f): as Oracle reads them
+    K := Pv(Pv(I));
+    AName := PartName(K) + '.' + T[I].Up;
+    while (U(Pv(K)) = '.') and IsNamePart(Pv(Pv(K))) do
+    begin
+      K := Pv(Pv(K));
+      AName := PartName(K) + '.' + AName;
+    end;
     if IsTablePlace(K) then
     begin
       Exit;   // INSERT INTO SALES.CUSTOMER (...): a table and its columns
     end;
-    AName := UpperCase(StringReplace(Src(K, I), ' ', '', [rfReplaceAll]));
     if Job.RoutineOf(AName, AInfo) and AInfo.Found then
     begin
       ASchema := AInfo.Owner;
@@ -1258,6 +1280,10 @@ begin
     else if IsWord(K) and IsTextFunction(T[K].Up) then
     begin
       Result := 'T';
+    end
+    else if IsWord(K) and IsNumberFunction(T[K].Up) then
+    begin
+      Result := 'n';
     end;
   end;
 end;
@@ -1285,6 +1311,85 @@ begin
   K1 := ArgKind(Args[0]);
   K2 := ArgKind(Args[1]);
   Result := Mix(K1, K2) or Mix(K2, K1);
+end;
+
+{ The operand A..B as a PostgreSQL date (its day): TRUNC(x) is x's day, and
+  now's day is CURRENT_DATE. PostgreSQL has no TRUNC of a date. }
+function TStmt.PgDayOf(A, B: Integer): string;
+var
+  Args: TArgs;
+  W: string;
+begin
+  // TRUNC(x), one argument: the day of x
+  if IsWord(A) and (T[A].Up = 'TRUNC') and (U(Nx(A)) = '(') and (CloseOf(Nx(A)) = B) then
+  begin
+    Args := ArgsOf(Nx(A));
+    if Length(Args) = 1 then
+    begin
+      Result := PgDayOf(Args[0].A, Args[0].B);
+      Exit;
+    end;
+  end;
+  if (A = B) and IsWord(A) then
+  begin
+    W := T[A].Up;
+    if (W = 'SYSDATE') or (W = 'LOCALTIMESTAMP') or (W = 'CURRENT_TIMESTAMP') or (W = 'SYSTIMESTAMP') or
+      (W = 'CURRENT_DATE') then
+    begin
+      Result := 'CURRENT_DATE';
+      Exit;
+    end;
+  end;
+  Result := '(' + Src(A, B) + ')::date';
+end;
+
+{ True when token I is the WITH of a query with a name that reads from
+  itself: WITH t (n) AS (SELECT 1 FROM dual UNION ALL SELECT n + 1 FROM t ...). }
+function TStmt.RecursiveWithAt(I: Integer): Boolean;
+var
+  K, O, C, J: Integer;
+  Nm: string;
+begin
+  Result := False;
+  if not IsWord(I) or (T[I].Up <> 'WITH') or (U(Pv(I)) = 'START') then
+  begin
+    Exit;
+  end;
+  K := Nx(I);
+  while (K >= 0) and IsNamePart(K) do
+  begin
+    Nm := PartName(K);
+    O := Nx(K);
+    if U(O) = '(' then
+    begin
+      O := Nx(CloseOf(O));   // the column list: t (n, path)
+    end;
+    if U(O) <> 'AS' then
+    begin
+      Exit;
+    end;
+    O := Nx(O);
+    C := CloseOf(O);
+    if C < 0 then
+    begin
+      Exit;
+    end;
+    for J := O + 1 to C - 1 do
+    begin
+      if IsNamePart(J) and (PartName(J) = Nm) and (U(Pv(J)) <> '.') and IsTablePlace(J) then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end;
+    // the next named query, after a comma
+    K := Nx(C);
+    if U(K) <> ',' then
+    begin
+      Exit;
+    end;
+    K := Nx(K);
+  end;
 end;
 
 { K, or the TODO PG comment right after it (a replacement takes it too). }
@@ -1431,6 +1536,27 @@ begin
     while (BlockEnd > I) and IsCommentTok(T[BlockEnd]) do
     begin
       Dec(BlockEnd);
+    end;
+  end;
+  // top-N the old way: SELECT ... FROM (SELECT ... ORDER BY ...) WHERE ROWNUM <= n.
+  // Oracle numbers the rows in the subquery's order; PostgreSQL doesn't
+  // promise to keep a subquery's order, so FETCH FIRST here could pick others.
+  for K := Sel + 1 to BlockEnd do
+  begin
+    if (Depth[K] = D + 1) and (U(K) = 'ORDER') and (U(Nx(K)) = 'BY') then
+    begin
+      N := K;
+      while (N > Sel) and not ((U(N) = '(') and (Depth[N] = D)) do
+      begin
+        Dec(N);
+      end;
+      if (N > Sel) and ((U(Nx(N)) = 'SELECT') or (U(Nx(N)) = 'WITH')) and
+        ((U(Pv(N)) = 'FROM') or (U(Pv(N)) = ',') or (U(Pv(N)) = 'JOIN')) then
+      begin
+        AWhy := 'the rows come from a subquery with ORDER BY: Oracle numbers them in that order, ' +
+          'PostgreSQL doesn''t promise to keep it (put the ORDER BY on this query, then FETCH FIRST)';
+        Exit;
+      end;
     end;
   end;
   // what Oracle applies after ROWNUM
@@ -1794,8 +1920,8 @@ begin
             Re := OperandEnd(Rs);
             if (Re >= 0) and IsDateLike(Rs, Re) then
             begin
-              Result := Flag(Re, 'date - date is days in Oracle, an interval for timestamps in PG: (' +
-                Src(Ls, L) + ')::date - (' + Src(Rs, Re) + ')::date for whole days', AEd);
+              Result := Flag(Re, 'date - date is days in Oracle, an interval for timestamps in PG: ' +
+                PgDayOf(Ls, L) + ' - ' + PgDayOf(Rs, Re) + ' for whole days', AEd);
             end;
           end;
         end;
@@ -2259,6 +2385,13 @@ begin
           Result := Flag(I, 'PG has no ROWID (ctid changes): use the table''s key', AEd);
         end;
       end;
+    cfRecursiveWith:
+      begin
+        if RecursiveWithAt(I) then
+        begin
+          Result := Flag(I, 'WITH RECURSIVE', AEd);
+        end;
+      end;
     cfSysContext:
       begin
         if IsCall(I, 'SYS_CONTEXT') then
@@ -2311,9 +2444,19 @@ begin
         if IsCall(I, 'NVL') and NvlMixed(I) then
         begin
           Args := ArgsOf(Nx(I));
-          Result := Flag(CloseOf(Nx(I)), 'NVL kept: COALESCE needs one type on both sides, e.g. ' +
-            'COALESCE(CAST(' + ArgSrc(0) + ' AS NUMERIC), ' + ArgSrc(1) + ') or a text value for ' +
-            ArgSrc(1), AEd);
+          if (ArgKind(Args[0]) in ['N', 'n']) and (ArgKind(Args[1]) in ['S', 'T']) then
+          begin
+            // a number, then text: the number as text, or a number in the text's place
+            Result := Flag(CloseOf(Nx(I)), 'NVL kept: COALESCE needs one type on both sides, e.g. ' +
+              'COALESCE(CAST(' + ArgSrc(0) + ' AS VARCHAR(40)), ' + ArgSrc(1) + ') or a number for ' +
+              ArgSrc(1), AEd);
+          end
+          else
+          begin
+            Result := Flag(CloseOf(Nx(I)), 'NVL kept: COALESCE needs one type on both sides, e.g. ' +
+              'COALESCE(CAST(' + ArgSrc(0) + ' AS NUMERIC), ' + ArgSrc(1) + ') or a text value for ' +
+              ArgSrc(1), AEd);
+          end;
         end;
       end;
     cfInstr, rpInstr:
@@ -2534,14 +2677,14 @@ end;
 
 { The order the rules are tried in at each token. }
 const
-  ApplyOrder: array[0..42] of TpgnConvRule = (
+  ApplyOrder: array[0..43] of TpgnConvRule = (
     crDecode, crNvl2, crNvl, crToNumber, crCastTypes, crSystimestamp, crSysdate, crDateArith,
     crRownum, crSubAlias, crExplicit, crConcatNull,
     rpDual, rpListagg, rpMinus, rpSequence, rpRegexpReplace, rpInstr, rpSubstrRight, rpTruncDate,
     rpLastDay, rpNextDay,
     cfListagg, cfTruncDate, cfAddMonths, cfMonthsBetween, cfLastDay, cfNextDay, cfDateMath, cfMinus,
     cfDual, cfSequence, cfConnectBy, cfRegexp, cfRegexpReplace, cfToChar, cfRownum, cfRowid, cfSysContext,
-    cfInstr, cfSubstr, cfNvlTypes, cfFunctions);
+    cfInstr, cfSubstr, cfNvlTypes, cfRecursiveWith, cfFunctions);
 
 function StatementKind(St: TStmt): Integer;   // 1 = convert, 2 = PL/SQL, 0 = leave alone
 var

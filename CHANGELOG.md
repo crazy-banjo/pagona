@@ -2,6 +2,59 @@
 
 Each change is a git commit.
 
+## 0.3.5: the Compatibility window edits, connects and imports; formatter and converter fixes
+- Format SQL: a comment after a column's comma (col, -- note) stays on
+  that column's line, in the SELECT, FROM, SET and WITH lists; it used to
+  move to a line of its own, under the column. With leading commas the
+  comment ends its column's line and the comma starts the next one. Packed
+  lists go on at the columns' indent after a comment. A comment on a line
+  of its own stays on its own line.
+- Format SQL, PostgreSQL: array literals and subscripts keep their
+  brackets tight (array['a', 'b'], tags[1], grid[1][2]).
+- Oracle/PostgreSQL Compatibility: the two sides are now Original SQL
+  (edit here) and Converted SQL (read-only). The Original SQL can be
+  edited in the window: type, paste, undo, comment and uncomment with the
+  keymap's keys (Ctrl+/; Ctrl+B and Ctrl+Shift+B in Amphibian; Ctrl+K
+  Ctrl+C and Ctrl+K Ctrl+U in Seattle), Find (Ctrl+F, F3). The Converted
+  SQL follows about a second after typing stops and is never edited by
+  hand, so it and the report always say what the converter made. The rules
+  found are listed again for what the SQL holds, with your ticks kept; Run
+  Both runs the Original SQL as it stands. The editor tab is still never
+  changed. Buttons: Copy Converted SQL, Save Converted SQL As..., Copy
+  Original SQL. The report says when the Original SQL was edited in the
+  window.
+- Oracle/PostgreSQL Compatibility opens with an empty editor too: the
+  Original SQL can be typed, pasted or imported there.
+- Oracle/PostgreSQL Compatibility, Import from File... (beside the
+  Original SQL's caption; Ctrl+O): a file's SQL becomes the Original SQL
+  and is converted at once. The file is only read; it goes in as one edit,
+  so Undo brings back what was there. Save Converted SQL As... suggests
+  the file's name with _pg and never writes over it; the report names the
+  file.
+- Oracle/PostgreSQL Compatibility, Connect...: the last line of the
+  Oracle (from) and PostgreSQL (to) drop-downs opens the saved connections
+  of that engine; the one picked is connected and becomes the drop-down's
+  choice, with its environment badge. It's opened as an Explorer
+  connection (shown open there) and stays open after the window closes,
+  until it's disconnected or Pagona closes: the window no longer depends
+  on a tab holding the session. Connecting Oracle this way converts again,
+  so functions and columns are looked up there.
+- Oracle/PostgreSQL Compatibility, fixes found by the tests:
+  - A DATE '...', TIMESTAMP '...' or INTERVAL '...' literal in a filter on
+    an outer-joined table no longer stops the (+) join's conversion.
+  - WHERE ROWNUM <= n over a subquery with ORDER BY (top-N) is marked TODO
+    PG, not converted to FETCH FIRST: Oracle numbers the rows in the
+    subquery's order, PostgreSQL doesn't promise to keep it.
+  - The TODO PG form for date - date has no TRUNC (PostgreSQL has none for
+    dates): CURRENT_DATE - (x)::date.
+  - NVL with a number function and text (NVL(LENGTH(x), 'none')) is marked
+    as two types, with the cast that fits; number with number still
+    converts.
+  - New rule, Mark recursive WITH: a WITH query that reads from itself
+    needs WITH RECURSIVE in PostgreSQL.
+  - A function called through a quoted schema or package ("SALES".f(1)) is
+    listed and marked with the stored functions.
+
 ## 0.3.1: Compatibility opens at once, Run Both fixes, a test suite
 - Oracle/PostgreSQL Compatibility opens at once: the window shows first,
   then converts, saying on its top line what it's waiting for ("Looking up

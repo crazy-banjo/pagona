@@ -133,14 +133,14 @@ SELECT * FROM (
         total_revenue DESC
 ) sub1
 -- Classic Oracle pre-12c row limiting
-FETCH FIRST 50 ROWS ONLY;
+WHERE ROWNUM /* TODO PG: ROWNUM: the rows come from a subquery with ORDER BY: Oracle numbers them in that order, PostgreSQL doesn't promise to keep it (put the ORDER BY on this query, then FETCH FIRST); PG has no ROWNUM: ROW_NUMBER() OVER (...) or FETCH FIRST */ <= 50;
 --@ notes
 (+) outer joins → LEFT JOIN ... ON: 1.
 Converted: e, d, r, o, oi, rt: 5 LEFT JOIN
 NVL → COALESCE: 6.
 DECODE → CASE: 1. A NULL search becomes IS NULL, since DECODE matches NULL to NULL.
-WHERE ROWNUM <= n → FETCH FIRST n ROWS ONLY: 1. Only where it means the same: no ORDER BY, GROUP BY, DISTINCT or aggregate in that query (Oracle applies ROWNUM before those).
 SYSDATE → LOCALTIMESTAMP: 3. The date and time now. Left as SYSDATE where a date is subtracted from it (that's flagged).
 Names for subqueries in FROM: 1. PostgreSQL before 16 requires one.
 TODO PG TRUNC of a date: 1 marked.
 TODO PG ADD_MONTHS: 1 marked. Nothing runs on both Oracle 19c and PostgreSQL: left as it is (it still runs on Oracle), with the PostgreSQL form in a /* TODO PG */ comment. At month end they differ: Oracle's Apr 30 + 1 is May 31.
+TODO PG ROWNUM that can't convert: 1 marked. ROWNUM in a query with ORDER BY, GROUP BY or DISTINCT, or outside a WHERE limit: PG has no ROWNUM.

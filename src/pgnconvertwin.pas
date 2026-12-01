@@ -12,23 +12,27 @@ unit pgnConvertWin;
 
 { The Oracle/PostgreSQL Compatibility window:
 
-    [rules found]  | Before          | After (converted and formatted)
+    [rules found]  | Original SQL (edit here) | Converted SQL (read-only)  Format: [profile v]
     ------------------------------------------------------------------
     What was done (log)
     [Export HTML...] [Export CSV...]
     Oracle (from): [connection v] PROD   PostgreSQL (to): [connection v] TEST   [Run Both and Compare]
     SAME: 5 rows from each, the same rows.
     [Oracle grid, first 100 rows]   |   [PostgreSQL grid, first 100 rows]
-    [Copy] [Save As...]                                              [Close]
+    [Copy Converted SQL] [Save Converted SQL As...] [Copy Original SQL]     [Close]
 
-  Ticks start fresh each time and re-make the After side. Run Both and
+  The Original SQL can be edited here (the editor's own keys: undo, comment
+  and uncomment as the keymap has them, Find); the Converted SQL is the
+  converter's alone and follows a moment after typing stops. The rules
+  found are listed again for what the SQL then holds, ticks kept. Ticks
+  start fresh each time the window opens. Run Both and
   Compare runs the original on Oracle and the converted SQL on PostgreSQL
   (SELECT only) and compares the rows, ignoring their order and leveling
   what the two engines show differently (numbers by value, dates and times
   in one form, empty text as NULL, trailing spaces). A row with no match on
   the other side is marked ≠. Without an Oracle connection the converted
-  SQL still runs on PostgreSQL. The editor is never changed: Copy, or Save
-  As a new file (never over the file the tab has open). }
+  SQL still runs on PostgreSQL. The editor tab is never changed: Copy, or
+  Save As a new file (never over the file the tab has open). }
 
 {$mode objfpc}{$H+}
 
@@ -37,13 +41,17 @@ interface
 uses
   Classes, SysUtils, Forms, Controls, Graphics, StdCtrls, ExtCtrls, Dialogs, Math, LCLType, StrUtils, Clipbrd,
   SynEdit, SynHighlighterSQL, pgnTypes, pgnAdapter, pgnQueryThread, pgnTheme, pgnSqlSplit, pgnResultGrid,
-  pgnOracleConvert, pgnConvertReport, pgnSqlFormat, pgnFormatProfiles, pgnFormatDlg;
+  pgnOracleConvert, pgnConvertReport, pgnSqlFormat, pgnFormatProfiles, pgnFormatDlg, pgnEditCmds, pgnKeymap,
+  SynEditTypes;
 
 type
   { Converts the reviewed SQL as AJob says: the text to show (formatted). }
   TpgnConvertFunc = function(AJob: TpgnConvJob): string of object;
 
   TpgnBusyFunc = function: Boolean of object;
+
+  { Tells the converter the Original SQL as it stands in the window. }
+  TpgnSetSourceProc = procedure(const AText: string) of object;
 
   { Sets the format profile the converted SQL is laid out with. }
   TpgnSetFormatProc = procedure(const AOpt: TpgnFormatOptions) of object;
@@ -56,6 +64,11 @@ type
     IsBusy: TpgnBusyFunc;   // its tab is running a query (nil: never)
   end;
   TpgnCompareTargets = array of TpgnCompareTarget;
+
+  { Connect... in a connection drop-down: the user picks a saved Oracle
+    (AOracle) or PostgreSQL connection and it's opened, to stay open after
+    the window closes. False when nothing was connected. }
+  TpgnConnectFunc = function(AOracle: Boolean; out ATarget: TpgnCompareTarget): Boolean of object;
 
   TpgnReviewSetup = record
     Before: string;
@@ -71,6 +84,9 @@ type
     Profiles: TpgnFormatProfiles;   // the format profiles, as in the Format window
     ProfileIndex: Integer;          // the one used last (the window starts on it)
     SetFormat: TpgnSetFormatProc;   // nil: no Format drop-down
+    SetSource: TpgnSetSourceProc;   // the Original SQL as edited in the window (nil: read-only)
+    Keymap: string;                 // the keymap in use, for the comment keys
+    Connect: TpgnConnectFunc;       // nil: no Connect... in the drop-downs
   end;
 
 { Shows the window. ASaved: the file the converted SQL was saved to ('' if
@@ -82,6 +98,7 @@ implementation
 const
   ShownRows = 100;
   RemoveName = 'Remove the name';
+  ConnectLine = 'Connect...';
   SchemaWhy = 'Without its schema name PostgreSQL finds a table or function through search_path, so it ' +
     'could read a different one. Tick to remove the name, or pick or type a PostgreSQL schema to put in its ' +
     'place. Packages and PL/SQL blocks are left alone.';
@@ -108,6 +125,22 @@ type
     FRulesP: TPanel;          // the rules found, filled after the first conversion
     FBusy: Boolean;           // converting (lookups on the database may take a while)
     FStarted: Boolean;        // the first conversion has been asked for
+    // the ticks, kept through edits of the Original SQL (the boxes are
+    // rebuilt when what's found changes)
+    FTickKnown, FTickOn: array[TpgnConvRule] of Boolean;
+    FFuncOff: TStringList;    // schemas whose functions aren't marked
+    FNameOn: TStringList;     // schema names ticked to remove or rename
+    FNameText: TStringList;   // schema=what its drop-down says
+    FRulesBox: TScrollBox;
+    FEditTimer: TTimer;       // converts a moment after typing stops
+    FCopyOrigBtn: TButton;
+    FImportBtn: TButton;
+    FImportedFile: string;    // the file the Original SQL was imported from ('' = none)
+    FBaseText: string;        // the Original SQL as it came (from the editor, or the file)
+    FFindText: string;
+    FChordK: Boolean;         // Seattle: Ctrl+K was pressed, the second key comes
+    FFromNone, FToNone: string;   // what a drop-down says with no connection open
+    FLastFrom, FLastTo: Integer;  // the drop-downs' picks, to go back to when Connect... is canceled
     FSummary: TLabel;
     FFromCombo, FToCombo: TComboBox;
     FFromBadge, FToBadge: TLabel;
@@ -163,6 +196,19 @@ type
     function NameTarget(AIndex: Integer): string;
     procedure AddSchemaChecks(ALines: TStrings);
     procedure WindowShow(Sender: TObject);
+    procedure SaveTicks;
+    procedure TicksToJob;
+    procedure ConvertSource(AData: PtrInt);
+    procedure OriginalChange(Sender: TObject);
+    procedure EditTimerTick(Sender: TObject);
+    procedure OriginalKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+    procedure ConvertedKeyPress(Sender: TObject; var Key: Char);
+    procedure CopyOriginalClick(Sender: TObject);
+    procedure ImportClick(Sender: TObject);
+    procedure FillConnCombo(ACombo: TComboBox; const ATargets: TpgnCompareTargets; const ANone: string;
+      ASelect: Integer);
+    function ConnectFrom(ACombo: TComboBox): Boolean;
+    procedure FindInOriginal(AAsk: Boolean);
     procedure FirstConvert(AData: PtrInt);
     procedure JobProgress(const AText: string);
     procedure ShowConverted;
@@ -181,6 +227,9 @@ begin
   FJob.Free;
   FSchemaNames.Free;
   FNameList.Free;
+  FFuncOff.Free;
+  FNameOn.Free;
+  FNameText.Free;
   inherited Destroy;
 end;
 
@@ -213,6 +262,8 @@ begin
   Result.Highlighter := AHl;
   Result.ReadOnly := True;
   Result.RightEdge := -1;
+  // the caret stays in the text: a click right of a line goes to its end
+  Result.Options := Result.Options - [eoScrollPastEol];
   {$IFDEF WINDOWS}
   Result.Font.Name := 'Consolas';
   {$ELSE}
@@ -249,8 +300,8 @@ begin
   FCompareAll.Enabled := not AValue;
   FStop.Visible := AValue;
   FCloseBtn.Enabled := not AValue;
-  FFromCombo.Enabled := not AValue and (Length(FSetup.FromTargets) > 0);
-  FToCombo.Enabled := not AValue and (Length(FSetup.ToTargets) > 0);
+  FFromCombo.Enabled := not AValue and ((Length(FSetup.FromTargets) > 0) or Assigned(FSetup.Connect));
+  FToCombo.Enabled := not AValue and ((Length(FSetup.ToTargets) > 0) or Assigned(FSetup.Connect));
   if AValue then
   begin
     Screen.Cursor := crHourGlass;
@@ -881,6 +932,7 @@ const
 begin
   Defaults := DefaultConvRules;
   Box := TScrollBox.Create(Self);
+  FRulesBox := Box;
   Box.Parent := AParent;
   Box.Align := alClient;
   Box.BorderStyle := bsNone;
@@ -904,7 +956,8 @@ begin
         Head(Heads[G]);
         Any := True;
       end;
-      FChecks[R] := Check(Info.Caption + '  (' + IntToStr(AFound.Counts[R]) + ')', Info.Why, R in Defaults);
+      FChecks[R] := Check(Info.Caption + '  (' + IntToStr(AFound.Counts[R]) + ')', Info.Why,
+        (FTickKnown[R] and FTickOn[R]) or (not FTickKnown[R] and (R in Defaults)));
     end;
     // stored functions: one box per schema, with the notes
     if (G = cgFlag) and (Length(AFound.Funcs) > 0) then
@@ -927,7 +980,8 @@ begin
             Cap := 'Mark ' + Sch[K] + ' functions';
           end;
           N := PtrInt(Sch.Objects[K]);
-          C := Check(Cap + '  (' + IntToStr(N) + ' call(s))', RuleInfo(cfFunctions).Why, True);
+          C := Check(Cap + '  (' + IntToStr(N) + ' call(s))', RuleInfo(cfFunctions).Why,
+            FFuncOff.IndexOf(Sch[K]) < 0);
           SetLength(FSchemaChecks, Length(FSchemaChecks) + 1);
           FSchemaChecks[High(FSchemaChecks)] := C;
           FSchemaNames.Add(Sch[K]);
@@ -946,12 +1000,17 @@ begin
       Head('Schema names (could change what a query returns)');
       for K := 0 to High(AFound.Schemas) do
       begin
-        C := Check(AFound.Schemas[K].Name + '.  (' + SchemaCountText(AFound.Schemas[K]) + ')', SchemaWhy, False);
+        C := Check(AFound.Schemas[K].Name + '.  (' + SchemaCountText(AFound.Schemas[K]) + ')', SchemaWhy,
+          FNameOn.IndexOfName(AFound.Schemas[K].Name) >= 0);
         Cb := TComboBox.Create(Self);
         Cb.Parent := Box;
         Cb.Style := csDropDown;
         Cb.Items.Add(RemoveName);
         Cb.ItemIndex := 0;
+        if FNameText.IndexOfName(AFound.Schemas[K].Name) >= 0 then
+        begin
+          Cb.Text := FNameText.Values[AFound.Schemas[K].Name];   // what it said before the edit
+        end;
         Cb.Hint := 'Remove the name, or pick or type the PostgreSQL schema to use instead';
         Cb.ShowHint := True;
         Cb.SetBounds(M + Scale96ToScreen(22), Y - Scale96ToScreen(2), Scale96ToScreen(250), Cb.Height);
@@ -990,17 +1049,48 @@ end;
 
 procedure TConvertWindow.FirstConvert(AData: PtrInt);
 begin
+  ConvertSource(0);
+end;
+
+{ Converts the Original SQL as it stands and builds the boxes again from
+  what's found in it: on opening, and a moment after an edit. What each
+  rule finds is counted whether or not it's on, so one conversion fills
+  both the boxes and the Converted SQL. Ticks are kept: a rule that goes
+  and comes back has its last setting. }
+procedure TConvertWindow.ConvertSource(AData: PtrInt);
+var
+  R: TpgnConvRule;
+begin
+  if FBusy or FRunning then
+  begin
+    FEditTimer.Enabled := True;   // again in a moment
+    Exit;
+  end;
   FBusy := True;
   Screen.Cursor := crHourGlass;
   try
-    // the rules start as the boxes do: the usual ones ticked, every
-    // schema's functions marked, no schema names changed. What each rule
-    // finds is counted whether or not it's on, so one conversion fills
-    // both the boxes and After.
-    FJob.Rules := DefaultConvRules;
+    SaveTicks;
+    FBeforeText := FBefore.Text;
+    if Assigned(FSetup.SetSource) then
+    begin
+      FSetup.SetSource(FBeforeText);
+    end;
+    TicksToJob;
     FJob.OnProgress := @JobProgress;
+    JobProgress('Converting...');
     FAfterText := FSetup.Convert(FJob);
     JobProgress('Showing the result...');
+    // the boxes again, for what this SQL holds
+    FreeAndNil(FRulesBox);
+    for R := Low(TpgnConvRule) to High(TpgnConvRule) do
+    begin
+      FChecks[R] := nil;
+    end;
+    FSchemaChecks := nil;
+    FNameChecks := nil;
+    FNameCombos := nil;
+    FreeAndNil(FSchemaNames);
+    FreeAndNil(FNameList);
     BuildRules(FRulesP, FJob);
     FillNameCombos;
   finally
@@ -1008,6 +1098,188 @@ begin
     FBusy := False;
   end;
   ShowConverted;
+end;
+
+{ Typing in the Original SQL: the conversion follows a moment after it stops. }
+procedure TConvertWindow.OriginalChange(Sender: TObject);
+begin
+  if not FStarted then
+  begin
+    Exit;
+  end;
+  FEditTimer.Enabled := False;
+  FEditTimer.Enabled := True;
+end;
+
+procedure TConvertWindow.EditTimerTick(Sender: TObject);
+begin
+  FEditTimer.Enabled := False;
+  if FBefore.Text <> FBeforeText then
+  begin
+    ConvertSource(0);
+  end;
+end;
+
+{ The editor's own keys in the Original SQL: comment and uncomment as the
+  keymap has them, Find and Find Next. }
+procedure TConvertWindow.OriginalKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+begin
+  // Seattle: Ctrl+K, then Ctrl+C comments and Ctrl+U uncomments
+  if FChordK then
+  begin
+    if Key in [VK_CONTROL, VK_SHIFT, VK_MENU] then
+    begin
+      Exit;
+    end;
+    FChordK := False;
+    if (Key = VK_C) and (ssCtrl in Shift) then
+    begin
+      CommentEditorLines(FBefore, cmComment);
+    end
+    else if (Key = VK_U) and (ssCtrl in Shift) then
+    begin
+      CommentEditorLines(FBefore, cmUncomment);
+    end;
+    Key := 0;
+    Exit;
+  end;
+  if SameText(FSetup.Keymap, KeymapSeattle) and (Key = VK_K) and (Shift = [ssCtrl]) then
+  begin
+    FChordK := True;
+    Key := 0;
+  end
+  else if (Key = VK_OEM_2) and (Shift = [ssCtrl]) then
+  begin
+    CommentEditorLines(FBefore, cmToggle);
+    Key := 0;
+  end
+  else if SameText(FSetup.Keymap, KeymapAmphibian) and (Key = VK_B) and (Shift = [ssCtrl]) then
+  begin
+    CommentEditorLines(FBefore, cmComment);
+    Key := 0;
+  end
+  else if SameText(FSetup.Keymap, KeymapAmphibian) and (Key = VK_B) and (Shift = [ssCtrl, ssShift]) then
+  begin
+    CommentEditorLines(FBefore, cmUncomment);
+    Key := 0;
+  end
+  else if (Key = VK_O) and (Shift = [ssCtrl]) then
+  begin
+    ImportClick(nil);
+    Key := 0;
+  end
+  else if (Key = VK_F) and (Shift = [ssCtrl]) then
+  begin
+    FindInOriginal(True);
+    Key := 0;
+  end
+  else if (Key = VK_F3) and (Shift = []) then
+  begin
+    FindInOriginal(FFindText = '');
+    Key := 0;
+  end;
+end;
+
+{ Find in the Original SQL, from the caret on, around the end once. }
+procedure TConvertWindow.FindInOriginal(AAsk: Boolean);
+var
+  S: string;
+begin
+  if AAsk then
+  begin
+    S := FFindText;
+    if FBefore.SelAvail and (Pos(#10, FBefore.SelText) = 0) then
+    begin
+      S := FBefore.SelText;
+    end;
+    if not InputQuery('Find', 'Find in the Original SQL:', S) or (S = '') then
+    begin
+      Exit;
+    end;
+    FFindText := S;
+  end;
+  if FBefore.SearchReplace(FFindText, '', []) = 0 then
+  begin
+    // not from here on: once more from the top
+    if FBefore.SearchReplace(FFindText, '', [ssoEntireScope]) = 0 then
+    begin
+      FSummary.Caption := '"' + FFindText + '" isn''t in the Original SQL.';
+    end;
+  end;
+end;
+
+{ The Converted SQL is the converter's: typing there says so. }
+procedure TConvertWindow.ConvertedKeyPress(Sender: TObject; var Key: Char);
+begin
+  if Key >= ' ' then
+  begin
+    FSummary.Caption := 'Converted SQL is read-only. Edit the Original SQL on the left; the conversion follows.';
+  end;
+end;
+
+procedure TConvertWindow.CopyOriginalClick(Sender: TObject);
+begin
+  Clipboard.AsText := FBefore.Text;
+  FSummary.Caption := 'Copied the Original SQL, as it stands here. ' + FSummaryText + '.';
+end;
+
+{ Import from File...: a file's SQL becomes the Original SQL, as one edit
+  (Undo brings back what was there). The file is only read. }
+procedure TConvertWindow.ImportClick(Sender: TObject);
+var
+  D: TOpenDialog;
+  L: TStringList;
+begin
+  if FBusy or FRunning or FBefore.ReadOnly then
+  begin
+    Exit;
+  end;
+  D := TOpenDialog.Create(Self);
+  L := TStringList.Create;
+  try
+    D.Title := 'Import the Original SQL from a File';
+    D.Filter := 'SQL files (*.sql)|*.sql|All files|*';
+    D.Options := D.Options + [ofFileMustExist];
+    if FImportedFile <> '' then
+    begin
+      D.InitialDir := ExtractFileDir(FImportedFile);
+    end
+    else if FSetup.OrigFile <> '' then
+    begin
+      D.InitialDir := ExtractFileDir(FSetup.OrigFile);
+    end;
+    if not D.Execute then
+    begin
+      Exit;
+    end;
+    try
+      L.LoadFromFile(D.FileName);
+    except
+      on E: Exception do
+      begin
+        FSummary.Caption := 'Could not read ' + D.FileName + ': ' + E.Message;
+        Exit;
+      end;
+    end;
+    FBefore.BeginUndoBlock;
+    try
+      FBefore.SelectAll;
+      FBefore.SelText := L.Text;
+    finally
+      FBefore.EndUndoBlock;
+    end;
+    FBefore.CaretXY := Point(1, 1);
+    FBefore.TopLine := 1;
+    FImportedFile := D.FileName;
+    FBaseText := FBefore.Text;
+    // converted now, not a moment later
+    FEditTimer.Enabled := False;
+    ConvertSource(0);
+    FBefore.SetFocus;
+  finally
+    L.Free;
+    D.Free;
+  end;
 end;
 
 { The top line while converting: what's being looked up, drawn at once. }
@@ -1318,10 +1590,132 @@ begin
   SetBadge(FToBadge, FSetup.ToTargets, ToTarget);
 end;
 
+{ A connection drop-down's lines: the sessions open, or a line saying
+  there's none, then Connect... }
+procedure TConvertWindow.FillConnCombo(ACombo: TComboBox; const ATargets: TpgnCompareTargets;
+  const ANone: string; ASelect: Integer);
+var
+  K: Integer;
+begin
+  ACombo.Items.BeginUpdate;
+  try
+    ACombo.Items.Clear;
+    for K := 0 to High(ATargets) do
+    begin
+      ACombo.Items.Add(ATargets[K].Caption);
+    end;
+    if Length(ATargets) = 0 then
+    begin
+      ACombo.Items.Add(ANone);
+    end;
+    if Assigned(FSetup.Connect) then
+    begin
+      ACombo.Items.Add(ConnectLine);
+    end;
+  finally
+    ACombo.Items.EndUpdate;
+  end;
+  ACombo.ItemIndex := Max(0, Min(ASelect, Max(0, High(ATargets))));
+  ACombo.Enabled := (Length(ATargets) > 0) or Assigned(FSetup.Connect);
+end;
+
+{ Connect... was picked: a saved connection is opened and becomes the
+  drop-down's pick. Canceled, the drop-down goes back to what it said. }
+function TConvertWindow.ConnectFrom(ACombo: TComboBox): Boolean;
+var
+  Tg: TpgnCompareTarget;
+  Oracle: Boolean;
+  K, N: Integer;
+begin
+  Oracle := ACombo = FFromCombo;
+  Result := FSetup.Connect(Oracle, Tg);
+  if not Result then
+  begin
+    if Oracle then
+    begin
+      ACombo.ItemIndex := FLastFrom;
+    end
+    else
+    begin
+      ACombo.ItemIndex := FLastTo;
+    end;
+    Exit;
+  end;
+  if Oracle then
+  begin
+    // a session already in the list is picked, not listed twice
+    N := -1;
+    for K := 0 to High(FSetup.FromTargets) do
+    begin
+      if FSetup.FromTargets[K].Adapter = Tg.Adapter then
+      begin
+        N := K;
+      end;
+    end;
+    if N < 0 then
+    begin
+      N := Length(FSetup.FromTargets);
+      SetLength(FSetup.FromTargets, N + 1);
+      FSetup.FromTargets[N] := Tg;
+    end;
+    if FSetup.LookupFrom = '' then
+    begin
+      FSetup.LookupFrom := Tg.Caption;   // functions and columns are looked up there from now on
+    end;
+    FillConnCombo(FFromCombo, FSetup.FromTargets, FFromNone, N);
+  end
+  else
+  begin
+    N := -1;
+    for K := 0 to High(FSetup.ToTargets) do
+    begin
+      if FSetup.ToTargets[K].Adapter = Tg.Adapter then
+      begin
+        N := K;
+      end;
+    end;
+    if N < 0 then
+    begin
+      N := Length(FSetup.ToTargets);
+      SetLength(FSetup.ToTargets, N + 1);
+      FSetup.ToTargets[N] := Tg;
+    end;
+    FillConnCombo(FToCombo, FSetup.ToTargets, FToNone, N);
+    FToInfoFor := -2;   // its schemas and search_path are read again
+  end;
+end;
+
 procedure TConvertWindow.ConnChange(Sender: TObject);
 var
   I: Integer;
+  C: TComboBox;
 begin
+  if (Sender is TComboBox) and Assigned(FSetup.Connect) then
+  begin
+    C := TComboBox(Sender);
+    if (C.ItemIndex >= 0) and (C.Items[C.ItemIndex] = ConnectLine) then
+    begin
+      if FBusy or FRunning then
+      begin
+        Exit;
+      end;
+      if not ConnectFrom(C) then
+      begin
+        Exit;
+      end;
+      if C = FFromCombo then
+      begin
+        // Oracle is there now: functions and columns can be looked up
+        FLastFrom := FFromCombo.ItemIndex;
+        ShowBadges;
+        FEditTimer.Enabled := False;
+        ConvertSource(0);
+        Exit;
+      end;
+    end;
+  end;
+  FLastFrom := FFromCombo.ItemIndex;
+  FLastTo := FToCombo.ItemIndex;
   ShowBadges;
   FCompareAll.Visible := False;
   FillNameCombos;
@@ -1348,7 +1742,7 @@ begin
   FRunAfter := '';
   if ToTarget < 0 then
   begin
-    Why := 'choose a PostgreSQL connection to test on (connect a tab, or one in the Explorer, to PostgreSQL).';
+    Why := 'choose a PostgreSQL connection to test on (Connect... in the PostgreSQL list opens one).';
   end
   else
   begin
@@ -1356,7 +1750,7 @@ begin
     After := StatementList(FAfterText, sdOracle);
     if (Length(Before) <> 1) or (Length(After) <> 1) then
     begin
-      Why := 'it compares one query at a time: select a single SELECT statement and convert that.';
+      Why := 'it compares one query at a time: the Original SQL needs to be a single SELECT statement.';
     end
     else if not StatementOnlyReads(Before[0]) or not StatementOnlyReads(After[0]) or
       (FirstKeyword(Before[0]) <> 'SELECT') then
@@ -1393,39 +1787,75 @@ end;
 
 { Converts with the ticked rules and refreshes everything that depends on
   the result: the After side, notes, summary, what Compare runs. }
-procedure TConvertWindow.Recompute;
+{ The boxes as they stand, into the store that outlives them. }
+procedure TConvertWindow.SaveTicks;
 var
   R: TpgnConvRule;
-  I: Integer;
+  I, K: Integer;
+begin
+  for R := Low(TpgnConvRule) to High(TpgnConvRule) do
+  begin
+    if FChecks[R] <> nil then
+    begin
+      FTickKnown[R] := True;
+      FTickOn[R] := FChecks[R].Checked;
+    end;
+  end;
+  for I := 0 to High(FSchemaChecks) do
+  begin
+    K := FFuncOff.IndexOf(FSchemaNames[I]);
+    if FSchemaChecks[I].Checked and (K >= 0) then
+    begin
+      FFuncOff.Delete(K);
+    end
+    else if not FSchemaChecks[I].Checked and (K < 0) then
+    begin
+      FFuncOff.Add(FSchemaNames[I]);
+    end;
+  end;
+  for I := 0 to High(FNameChecks) do
+  begin
+    FNameText.Values[FNameList[I]] := FNameCombos[I].Text;
+    K := FNameOn.IndexOfName(FNameList[I]);
+    if K >= 0 then
+    begin
+      FNameOn.Delete(K);
+    end;
+    if FNameChecks[I].Checked then
+    begin
+      FNameOn.Add(FNameList[I] + '=' + NameTarget(I));
+    end;
+  end;
+end;
+
+{ What the conversion does, from the stored ticks: a rule never shown yet
+  starts as its box would (the usual ones on). }
+procedure TConvertWindow.TicksToJob;
+var
+  R: TpgnConvRule;
+  Defaults: TpgnConvRules;
+begin
+  Defaults := DefaultConvRules;
+  FJob.Rules := [cfFunctions];
+  for R := Low(TpgnConvRule) to High(TpgnConvRule) do
+  begin
+    if (FTickKnown[R] and FTickOn[R]) or (not FTickKnown[R] and (R in Defaults)) then
+    begin
+      Include(FJob.Rules, R);
+    end;
+  end;
+  FJob.SkipSchemas.Assign(FFuncOff);
+  FJob.SchemaMap.Assign(FNameOn);
+end;
+
+procedure TConvertWindow.Recompute;
 begin
   if FBusy then
   begin
     Exit;
   end;
-  FJob.Rules := [cfFunctions];
-  for R := Low(TpgnConvRule) to High(TpgnConvRule) do
-  begin
-    if (FChecks[R] <> nil) and FChecks[R].Checked then
-    begin
-      Include(FJob.Rules, R);
-    end;
-  end;
-  FJob.SkipSchemas.Clear;
-  for I := 0 to High(FSchemaChecks) do
-  begin
-    if not FSchemaChecks[I].Checked then
-    begin
-      FJob.SkipSchemas.Add(FSchemaNames[I]);
-    end;
-  end;
-  FJob.SchemaMap.Clear;
-  for I := 0 to High(FNameChecks) do
-  begin
-    if FNameChecks[I].Checked then
-    begin
-      FJob.SchemaMap.Add(FNameList[I] + '=' + NameTarget(I));
-    end;
-  end;
+  SaveTicks;
+  TicksToJob;
   FBusy := True;
   Screen.Cursor := crHourGlass;
   try
@@ -1515,7 +1945,7 @@ begin
     FSummaryText := FSummaryText + ', ' + IntToStr(PgOnly) + ' PostgreSQL only';
   end;
   FSummary.Caption := FSummaryText + ' (search for "TODO PG" to find them). Ticks apply to this SQL only. ' +
-    'Your editor isn''t changed: Copy or Save As takes the result.';
+    'Your editor tab isn''t changed: Copy Converted SQL or Save Converted SQL As takes the result.';
   FCompareAll.Visible := False;
   CompareState;
 end;
@@ -1541,7 +1971,7 @@ end;
 procedure TConvertWindow.CopyClick(Sender: TObject);
 begin
   Clipboard.AsText := FAfterText;
-  FSummary.Caption := 'Copied the converted SQL. ' + FSummaryText + '.';
+  FSummary.Caption := 'Copied the Converted SQL. ' + FSummaryText + '.';
 end;
 
 { Always a new file: the tab's own file is never written over. }
@@ -1557,7 +1987,12 @@ begin
     D.Filter := 'SQL files (*.sql)|*.sql|All files|*';
     D.DefaultExt := 'sql';
     D.Options := D.Options + [ofOverwritePrompt];
-    if FSetup.OrigFile <> '' then
+    if FImportedFile <> '' then
+    begin
+      D.InitialDir := ExtractFileDir(FImportedFile);
+      D.FileName := ChangeFileExt(ExtractFileName(FImportedFile), '') + '_pg.sql';
+    end
+    else if FSetup.OrigFile <> '' then
     begin
       D.InitialDir := ExtractFileDir(FSetup.OrigFile);
       D.FileName := ChangeFileExt(ExtractFileName(FSetup.OrigFile), '') + '_pg.sql';
@@ -1572,7 +2007,8 @@ begin
         Exit;
       end;
       Target := D.FileName;
-      if (FSetup.OrigFile <> '') and SameText(ExpandFileName(Target), ExpandFileName(FSetup.OrigFile)) then
+      if ((FSetup.OrigFile <> '') and SameText(ExpandFileName(Target), ExpandFileName(FSetup.OrigFile))) or
+        ((FImportedFile <> '') and SameText(ExpandFileName(Target), ExpandFileName(FImportedFile))) then
       begin
         MessageDlg('Save As', 'That''s the original file. Pagona never saves over it: choose another name.',
           mtInformation, [mbOK], 0);
@@ -1626,6 +2062,14 @@ end;
 function ReportInfoOf(F: TConvertWindow): TpgnReportInfo;
 begin
   Result.Source := F.FSetup.Source;
+  if F.FImportedFile <> '' then
+  begin
+    Result.Source := F.FImportedFile;
+  end;
+  if F.FBeforeText <> F.FBaseText then
+  begin
+    Result.Source := Result.Source + ', edited in the Compatibility window';
+  end;
   Result.Connection := F.FSetup.LookupFrom;
   Result.Converted := F.FAfterText;
 end;
@@ -1651,29 +2095,14 @@ var
 
   function Combo(AParent: TWinControl; AX, AW: Integer; const ATargets: TpgnCompareTargets; ADefault: Integer;
     const ANone: string): TComboBox;
-  var
-    K: Integer;
   begin
     Result := TComboBox.Create(F);
     Result.Parent := AParent;
     Result.Style := csDropDownList;
-    for K := 0 to High(ATargets) do
-    begin
-      Result.Items.Add(ATargets[K].Caption);
-    end;
     Result.SetBounds(AX, F.Scale96ToScreen(6), AW, Result.Height);
     Result.Constraints.MinWidth := AW;
+    F.FillConnCombo(Result, ATargets, ANone, ADefault);
     Result.OnChange := @F.ConnChange;
-    if Length(ATargets) = 0 then
-    begin
-      Result.Items.Add(ANone);
-      Result.ItemIndex := 0;
-      Result.Enabled := False;
-    end
-    else
-    begin
-      Result.ItemIndex := Max(0, Min(ADefault, High(ATargets)));
-    end;
   end;
 
   function Badge(AParent: TWinControl; AX: Integer): TLabel;
@@ -1807,8 +2236,10 @@ begin
     L.Caption := 'Oracle (from):';
     L.SetBounds(X, F.Scale96ToScreen(12), F.Scale96ToScreen(90), L.Height);
     Inc(X, F.Scale96ToScreen(94));
-    F.FFromCombo := Combo(CmpP, X, F.Scale96ToScreen(300), ASetup.FromTargets, ASetup.DefaultFrom,
-      '(no Oracle connection open)');
+    F.FFromNone := '(no Oracle connection open)';
+    F.FToNone := '(no PostgreSQL connection open)';
+    F.FFromCombo := Combo(CmpP, X, F.Scale96ToScreen(300), ASetup.FromTargets, ASetup.DefaultFrom, F.FFromNone);
+    F.FLastFrom := F.FFromCombo.ItemIndex;
     Inc(X, F.Scale96ToScreen(306));
     F.FFromBadge := Badge(CmpP, X);
     Inc(X, F.Scale96ToScreen(56));
@@ -1817,8 +2248,8 @@ begin
     L.Caption := 'PostgreSQL (to):';
     L.SetBounds(X, F.Scale96ToScreen(12), F.Scale96ToScreen(104), L.Height);
     Inc(X, F.Scale96ToScreen(108));
-    F.FToCombo := Combo(CmpP, X, F.Scale96ToScreen(300), ASetup.ToTargets, ASetup.DefaultTo,
-      '(no PostgreSQL connection open)');
+    F.FToCombo := Combo(CmpP, X, F.Scale96ToScreen(300), ASetup.ToTargets, ASetup.DefaultTo, F.FToNone);
+    F.FLastTo := F.FToCombo.ItemIndex;
     Inc(X, F.Scale96ToScreen(306));
     F.FToBadge := Badge(CmpP, X);
     Inc(X, F.Scale96ToScreen(56));
@@ -1887,17 +2318,25 @@ begin
     Bottom.Anchors := [akLeft, akRight, akBottom];
     F.FCopyBtn := TButton.Create(F);
     F.FCopyBtn.Parent := Bottom;
-    F.FCopyBtn.Caption := 'Copy';
-    F.FCopyBtn.Hint := 'Copies the converted SQL';
+    F.FCopyBtn.Caption := 'Copy Converted SQL';
+    F.FCopyBtn.Hint := 'Copies the Converted SQL';
     F.FCopyBtn.ShowHint := True;
-    F.FCopyBtn.SetBounds(M, F.Scale96ToScreen(9), F.Scale96ToScreen(100), F.Scale96ToScreen(28));
+    F.FCopyBtn.SetBounds(M, F.Scale96ToScreen(9), F.Scale96ToScreen(160), F.Scale96ToScreen(28));
     F.FCopyBtn.OnClick := @F.CopyClick;
     F.FSaveBtn := TButton.Create(F);
     F.FSaveBtn.Parent := Bottom;
-    F.FSaveBtn.Caption := 'Save As...';
-    F.FSaveBtn.Hint := 'Saves the converted SQL to a new file (never over the original)';
+    F.FSaveBtn.Caption := 'Save Converted SQL As...';
+    F.FSaveBtn.Hint := 'Saves the Converted SQL to a new file (never over the original)';
     F.FSaveBtn.ShowHint := True;
-    F.FSaveBtn.SetBounds(M + F.Scale96ToScreen(108), F.Scale96ToScreen(9), F.Scale96ToScreen(110),
+    F.FCopyOrigBtn := TButton.Create(F);
+    F.FCopyOrigBtn.Parent := Bottom;
+    F.FCopyOrigBtn.Caption := 'Copy Original SQL';
+    F.FCopyOrigBtn.Hint := 'Copies the Original SQL as it stands here, with your edits';
+    F.FCopyOrigBtn.ShowHint := True;
+    F.FCopyOrigBtn.SetBounds(M + F.Scale96ToScreen(376), F.Scale96ToScreen(9), F.Scale96ToScreen(150),
+      F.Scale96ToScreen(28));
+    F.FCopyOrigBtn.OnClick := @F.CopyOriginalClick;
+    F.FSaveBtn.SetBounds(M + F.Scale96ToScreen(168), F.Scale96ToScreen(9), F.Scale96ToScreen(200),
       F.Scale96ToScreen(28));
     F.FSaveBtn.OnClick := @F.SaveAsClick;
     F.FCloseBtn := TButton.Create(F);
@@ -1946,10 +2385,44 @@ begin
     RightP.Align := alClient;
     RightP.BevelOuter := bvNone;
     RightP.Caption := '';
-    F.FBefore := F.MakeEditor(LeftP, 'Before', F.FHlBefore, ASetup.FontSize, ASetup.Theme, HeadP);
-    F.FAfter := F.MakeEditor(RightP, 'After (converted and formatted)', F.FHlAfter,
+    F.FFuncOff := TStringList.Create;
+    F.FFuncOff.CaseSensitive := False;
+    F.FNameOn := TStringList.Create;
+    F.FNameOn.CaseSensitive := False;
+    F.FNameText := TStringList.Create;
+    F.FNameText.CaseSensitive := False;
+    F.FEditTimer := TTimer.Create(F);
+    F.FEditTimer.Enabled := False;
+    F.FEditTimer.Interval := 900;
+    F.FEditTimer.OnTimer := @F.EditTimerTick;
+    // the Original SQL can be edited here (the editor tab is never changed);
+    // the Converted SQL is the converter's alone
+    F.FBefore := F.MakeEditor(LeftP, 'Original SQL  (edit here)', F.FHlBefore, ASetup.FontSize, ASetup.Theme,
+      HeadP);
+    F.FBefore.ReadOnly := not Assigned(ASetup.SetSource);
+    F.FBaseText := ASetup.Before;
+    if not F.FBefore.ReadOnly then
+    begin
+      F.FImportBtn := TButton.Create(F);
+      F.FImportBtn.Parent := HeadP;
+      F.FImportBtn.Caption := 'Import from File...';
+      F.FImportBtn.Hint := 'Brings a file''s SQL into the Original SQL (Ctrl+O). The file is only read; ' +
+        'Undo brings back what was here.';
+      F.FImportBtn.ShowHint := True;
+      F.FImportBtn.Width := F.Scale96ToScreen(140);
+      F.FImportBtn.Align := alLeft;
+      F.FImportBtn.Left := F.Scale96ToScreen(2000);   // after the caption
+      F.FImportBtn.BorderSpacing.Top := F.Scale96ToScreen(2);
+      F.FImportBtn.BorderSpacing.Bottom := F.Scale96ToScreen(2);
+      F.FImportBtn.OnClick := @F.ImportClick;
+    end;
+    F.FBefore.OnChange := @F.OriginalChange;
+    F.FBefore.OnKeyDown := @F.OriginalKeyDown;
+    F.FAfter := F.MakeEditor(RightP, 'Converted SQL  (read-only)', F.FHlAfter,
       ASetup.FontSize, ASetup.Theme, HeadP);
     F.FAfter.ReadOnly := True;
+    F.FAfter.Color := clPgnSurface;   // a quiet cue; the caption says it in words
+    F.FAfter.OnKeyPress := @F.ConvertedKeyPress;
     // the format profile After is laid out with: the same list as the Format window
     if Assigned(ASetup.SetFormat) and (Length(ASetup.Profiles) > 0) then
     begin
@@ -1978,6 +2451,7 @@ begin
       F.FFormatCombo.OnChange := @F.FormatChange;
     end;
     F.FBefore.Text := ASetup.Before;
+    F.FBaseText := F.FBefore.Text;   // as the editor holds it (line ends and all)
     F.ShowBadges;
     F.FToInfoFor := -2;
     F.FCompare.Enabled := False;   // until the first conversion is done

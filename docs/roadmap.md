@@ -40,53 +40,29 @@ Priority order set by Randy (2026-10-21, reordered 2026-10-23).
 4. AI assistant (plan: ai-assistant-plan.md).
 5. Saving passwords to the Windows credential store.
 
-## Versions (Randy, 2026-11-10)
+## Versions (Randy, 2026-11-30)
 
-- 0.3.0: code completion (functions and procedures after a schema, Oracle
-  package members), with what was planned for 0.2.6 (never released):
-  schema names and Format in the Compatibility window, code views in the
-  editor's font size, the window opening without a connection. Released
-  for Windows first.
-- Then the Linux build of 0.3.0 and its release: still 0.3.0, since
-  making it work on Linux isn't a new feature. No RC builds: a release is
-  the release.
+- 0.3.1: the first release of the current repository.
+- 0.3.5: the formatter's comment fix, the fixes the tests found, the
+  Compatibility window's editable Original SQL and "Connect..." in its
+  drop-downs. Tried first as test builds from the private test repository
+  (v0.3.5-test1, -test2, ...). When it's solid on Windows, the Linux build
+  follows under the same version.
 
-## Found by the tests (2026-11-11), not fixed yet
+## Found by the tests
 
-- Formatter: a comment after a column's comma (col, -- note) moves to its
-  own line, so it reads as the next column's. Every column of a long
-  report shifts by one. tests/format/085 (known issue).
-- Formatter, PostgreSQL: array['a'] becomes array [ 'a' ].
-  tests/format/125 (known issue).
-- Converter: the TODO PG form for date - date keeps Oracle's TRUNC:
-  (trunc(LOCALTIMESTAMP))::date - (trunc(x))::date. PostgreSQL has no
-  TRUNC of a date; CURRENT_DATE - (x)::date says the same.
-- Converter: NVL with two types isn't caught when the number comes from a
-  built-in function (NVL(LENGTH(x), 'none')): only number literals, text
-  functions and looked-up stored functions are known.
-- Converter: a function called through a quoted schema ("SALES".f(1))
-  isn't listed with the stored functions.
-- Converter: a DATE '2025-01-01' literal in a filter on an outer-joined
-  table: the word DATE is taken for a column and the whole (+) join is
-  left as written. tests/convert/115 (known issue).
-- Converter: WHERE ROWNUM <= n around a subquery with ORDER BY becomes
-  FETCH FIRST n on the outer query. Oracle keeps the subquery's order;
-  PostgreSQL doesn't promise to. Mark it, or move the ORDER BY out.
-  tests/convert/900.
-- Converter: a recursive WITH is written WITH RECURSIVE in PostgreSQL;
-  Oracle writes plain WITH. Mark it TODO PG.
+- Done 2026-11-30 (0.3.5): the formatter's comment after a comma and array
+  brackets; the converter's DATE literal in a (+) filter, ROWNUM top-N over
+  an ordered subquery, TRUNC in the date - date note, NVL with a number
+  function, recursive WITH, functions through a quoted schema. Nothing
+  open.
 
 ## Consider for the next release
 
-- Oracle/PostgreSQL Compatibility window: make the Before and After panes
-  editable, like the query editor (undo, find, comment/uncomment with the
-  keymap's keys), so a line can be commented out and Run Both tried again
-  without converting from the start. Kept read-only in 0.2.5 (Randy,
-  2026-11-06). Sketch: Run Both runs what the panes hold; a Convert Again
-  button re-converts Before with the current ticks; changing a tick or
-  Convert Again asks before replacing hand edits in After; Copy and Save
-  As take After as edited; the report says when After was edited by hand.
-  Open question: with a selection, run only the selection (as F5 does)?
+- Done 2026-11-30 (0.3.5): Oracle/PostgreSQL Compatibility, the Original
+  SQL can be edited in the window; the Converted SQL stays read-only, pure
+  output of the converter (Randy: edits on the left, the right is managed
+  by the converter).
 - Done 2026-11-06: Object Browser (Amphibian; Object Explorer in Seattle,
   the Explorer in Plume): the font size couldn't be changed where it shows
   code. The Definition page and the Describe window's Script page now use
@@ -96,11 +72,11 @@ Priority order set by Randy (2026-10-21, reordered 2026-10-23).
   in the grid, "Not run: ..." when it doesn't run, questions over the
   window. The window opens first and converts once; column lookups are
   kept while it's open.
-- Oracle/PostgreSQL Compatibility: "Connect..." in the Oracle and
-  PostgreSQL drop-downs, so a session doesn't depend on a tab holding it
-  (switching a tab's session closes the one it held). Open: whether the new
-  session stays in the Explorer / Object Browser after the window closes,
-  and which version it goes in.
+- Done 2026-11-30 (0.3.5): Oracle/PostgreSQL Compatibility, "Connect..."
+  in the Oracle and PostgreSQL drop-downs; the session is held as an
+  Explorer connection until it's disconnected or Pagona closes. Also: the
+  window opens with an empty editor, and Import from File... brings a
+  file's SQL into the Original SQL.
 
 ## Before release
 

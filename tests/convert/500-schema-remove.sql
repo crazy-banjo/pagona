@@ -19,5 +19,5 @@ INSERT INTO audit_log (id) SELECT audit_seq.NEXTVAL FROM customers;
 UPDATE customers SET active = 'N';
 DELETE orders WHERE 1 = 0;
 --@ notes
-SALES functions: 1 function(s), 1 call(s), not marked.
+SALES functions: 2 function(s), 2 call(s), not marked.
 Schema name SALES removed: 9 place(s) (5 tables, 2 functions, 2 columns or sequences).

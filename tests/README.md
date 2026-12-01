@@ -12,7 +12,7 @@ Free Pascal 3.2.2 is all it takes (no Lazarus):
     tests/runtests
 
 It prints each failure with its first different line, then a count
-("50 passed, 0 failed, 3 known issue(s)."). GitHub runs the same on every
+("63 passed, 0 failed."). GitHub runs the same on every
 push (.github/workflows/tests.yml).
 
 ## A case is a text file

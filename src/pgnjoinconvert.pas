@@ -756,6 +756,24 @@ begin
           I := J + 1;
           Continue;
         end;
+        // a typed literal (DATE '2025-01-01', TIMESTAMP '...', INTERVAL '7' DAY):
+        // its words aren't columns
+        if (T[I].Kind = tkWord) and (I + 1 <= Conds[N].ToTok) and (T[I + 1].Kind = tkString) and
+          ((T[I].Up = 'DATE') or (T[I].Up = 'TIMESTAMP') or (T[I].Up = 'INTERVAL')) then
+        begin
+          J := I + 2;
+          if T[I].Up = 'INTERVAL' then
+          begin
+            // the unit after it: DAY, YEAR TO MONTH, DAY(3) TO SECOND ...
+            while (J <= Conds[N].ToTok) and (T[J].Kind = tkWord) and
+              (Pos(';' + T[J].Up + ';', ';YEAR;MONTH;DAY;HOUR;MINUTE;SECOND;TO;') > 0) do
+            begin
+              Inc(J);
+            end;
+          end;
+          I := J;
+          Continue;
+        end;
         // unqualified: a column unless it's a keyword, a function or a constant
         if (T[I].Kind = tkWord) and (IsSqlKeyword(T[I].Up) or IsPseudo(T[I].Up) or
           (TU(T, I + 1) = '(') or (Copy(T[I].Text, 1, 1) = ':') or (Copy(T[I].Text, 1, 1) = '&')) then

@@ -42,7 +42,7 @@ uses
   SynEdit, SynEditKeyCmds, SynEditTypes, pgnFindCombo,
   pgnTypes, pgnAdapter, pgnAdapters, pgnConnections, pgnSettings, pgnKeymap,
   ExtTabCtrl, ExtTabCtrlDrawing, ExtPageCtrl,
-  pgnSqlSplit, pgnConnectDlg, pgnOptionsDlg, pgnScriptGen, pgnQueryTab,
+  pgnSqlSplit, pgnConnectDlg, pgnOptionsDlg, pgnScriptGen, pgnQueryTab, pgnEditCmds,
   pgnTheme, pgnToolbar, pgnStatusBar, pgnResultGrid, pgnRoutineDlg, SynHighlighterSQL, pgnDbaLog,
   pgnAmphibian, pgnIcons, Process, pgnConnectWin, pgnPendingWin, pgnMenuColor, pgnAdapterMSSQL, pgnDescribeWin, pgnAboutDlg, pgnSession,
   pgnSqlFormat, pgnJoinConvert, pgnConvertWin, pgnFormatProfiles, pgnFormatDlg, fpjson, pgnOracleConvert;
@@ -366,6 +366,8 @@ type
       var ATargets: TpgnCompareTargets);
     function ConvertForReview(AJob: TpgnConvJob): string;
     procedure SetConvFormat(const AOpt: TpgnFormatOptions);
+    procedure SetConvSource(const AText: string);
+    function ConnectForCompare(AOracle: Boolean; out ATarget: TpgnCompareTarget): Boolean;
     function LookupRoutine(const AName: string; out AInfo: TpgnRoutineInfo): Boolean;
     function EditorDialect(ATab: TpgnQueryTab): TpgnDialect;
     function LookupColumns(const ATable: string): TStrings;
@@ -6685,6 +6687,89 @@ begin
   FConvOpt := AOpt;
 end;
 
+{ The Compatibility window's Original SQL as edited there: what's converted
+  from then on (the editor tab keeps its own text). }
+procedure TpgnMainForm.SetConvSource(const AText: string);
+begin
+  FConvSource := AText;
+end;
+
+{ Connect... in the Compatibility window's drop-downs: a saved Oracle or
+  PostgreSQL connection, picked from the list and opened as an Explorer
+  connection. It stays open after the window closes, until it's
+  disconnected or Pagona closes, like any other. }
+function TpgnMainForm.ConnectForCompare(AOracle: Boolean; out ATarget: TpgnCompareTarget): Boolean;
+var
+  W: TpgnConnectWindow;
+  Pick, Idx: Integer;
+  Info: TpgnConnectionInfo;
+begin
+  Result := False;
+  ATarget := Default(TpgnCompareTarget);
+  W := TpgnConnectWindow.CreateWin(Self, FStore, '');
+  try
+    W.OnNewConnection := @WinNewConnection;
+    W.OnEditConnection := @WinEditConnection;
+    W.OnDeleteConnection := @WinDeleteConnection;
+    if AOracle then
+    begin
+      W.ShowOnly([feOracle]);
+      W.Caption := 'Connect to Oracle';
+    end
+    else
+    begin
+      W.ShowOnly([fePostgreSQL]);
+      W.Caption := 'Connect to PostgreSQL';
+    end;
+    // over the Compatibility window, never behind it
+    if Screen.ActiveCustomForm <> nil then
+    begin
+      W.PopupMode := pmExplicit;
+      W.PopupParent := Screen.ActiveCustomForm;
+    end;
+    if W.ShowModal <> mrOK then
+    begin
+      Exit;
+    end;
+    Pick := W.Chosen;
+  finally
+    W.Free;
+  end;
+  if (Pick < 0) or (Pick >= FStore.Count) then
+  begin
+    Exit;
+  end;
+  Info := FStore.Items[Pick];
+  Idx := ExplorerIndexOfId(Info.Id);
+  if (Idx < 0) or not EnsureExplorerConnected(Idx) then
+  begin
+    Exit;
+  end;
+  if FSea then
+  begin
+    SyncSeattleRoots;
+  end;
+  // shown open in the Explorer / Object Explorer, so it's plain it's held
+  if not FAmph and (FExplorer[Idx].Root <> nil) then
+  begin
+    FExplorer[Idx].Root.Expand(False);
+  end;
+  ATarget.Caption := ConnectionLongLabel(Info) + ' (Explorer)';
+  ATarget.Env := Info.Environment;
+  ATarget.Adapter := FExplorer[Idx].Adapter;
+  ATarget.IsBusy := nil;
+  // the first Oracle session: functions and columns are looked up there
+  if AOracle and (FLookupAdapter = nil) then
+  begin
+    FLookupAdapter := FExplorer[Idx].Adapter;
+  end;
+  if FAmph or FSea then
+  begin
+    UpdateAmphBars;
+  end;
+  Result := True;
+end;
+
 { A stored function, from the lookup session's data dictionary; each name
   once per review (the window converts again on every tick). False when
   there's no Oracle session to ask. }
@@ -6796,11 +6881,8 @@ begin
     Src := T.Editor.Text;
     Where := 'the editor';
   end;
-  if Trim(Src) = '' then
-  begin
-    FStatus.Texts[2] := 'Nothing to convert';
-    Exit;
-  end;
+  // an empty editor is fine: the Original SQL can be typed, pasted or
+  // imported from a file in the window
   Setup := Default(TpgnReviewSetup);
   Setup.Before := Src;
   Setup.Source := Where;
@@ -6830,6 +6912,9 @@ begin
   Setup.Profiles := LoadFormatProfiles(FSettings.SharedFormatFolder);
   Setup.ProfileIndex := Max(0, ProfileIndex(Setup.Profiles, FSettings.FormatProfile));
   Setup.SetFormat := @SetConvFormat;
+  Setup.SetSource := @SetConvSource;
+  Setup.Keymap := FKeymap;
+  Setup.Connect := @ConnectForCompare;
   FRoutineNames := TStringList.Create;
   FRoutineNames.Sorted := False;
   FRoutineInfos := nil;

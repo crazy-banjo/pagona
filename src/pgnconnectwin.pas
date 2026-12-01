@@ -36,9 +36,14 @@ type
   TpgnConnEditFunc = function(AStoreIndex: Integer): Boolean of object;
   TpgnConnNewFunc = function: Boolean of object;
 
+  TpgnEngineSet = set of TpgnEngine;
+
   TpgnConnectWindow = class(TForm)
   private
     FStore: TpgnConnectionStore;
+    FEngines: TpgnEngineSet;       // only these are listed ([] = all)
+    FRowStore: array of Integer;   // the store index of each row
+    FSelectId: string;
     FGrid: TpgnResultGrid;
     FNote: TLabel;
     FBtnNew, FBtnEdit, FBtnDelete, FBtnConnect, FBtnCancel: TButton;
@@ -59,6 +64,9 @@ type
     procedure BarResize(Sender: TObject);
   public
     constructor CreateWin(AOwner: TComponent; AStore: TpgnConnectionStore; const ASelectId: string);
+    { Lists only the connections of these engines (the Compatibility
+      window's Connect... asks for one engine). }
+    procedure ShowOnly(AEngines: TpgnEngineSet);
     { The store index picked, or -1 if the window was closed. }
     property Chosen: Integer read FChosen;
     property OnNewConnection: TpgnConnNewFunc read FOnNew write FOnNew;
@@ -167,7 +175,7 @@ end;
 procedure TpgnConnectWindow.Fill(const ASelectId: string);
 var
   R: TpgnResultSet;
-  I, Pick: Integer;
+  I, K, N, Pick: Integer;
   Info: TpgnConnectionInfo;
 
   procedure SetCell(ARow, ACol: Integer; const AText: string);
@@ -185,11 +193,21 @@ begin
   R.Columns[3] := 'Database / alias';
   R.Columns[4] := 'Engine';
   R.Columns[5] := 'Server';
+  FSelectId := ASelectId;
   SetLength(R.Rows, FStore.Count);
+  SetLength(FRowStore, FStore.Count);
   Pick := 0;
-  for I := 0 to FStore.Count - 1 do
+  N := 0;
+  for K := 0 to FStore.Count - 1 do
   begin
-    Info := FStore.Items[I];
+    Info := FStore.Items[K];
+    if (FEngines <> []) and not (Info.Engine in FEngines) then
+    begin
+      Continue;
+    end;
+    I := N;
+    FRowStore[I] := K;
+    Inc(N);
     SetLength(R.Rows[I].Values, 6);
     SetLength(R.Rows[I].Nulls, 6);
     if Info.Environment = enNone then
@@ -231,20 +249,32 @@ begin
       Pick := I;
     end;
   end;
+  SetLength(R.Rows, N);
+  SetLength(FRowStore, N);
   FGrid.ShowData(R);   // the grid keeps it
-  if FStore.Count > 0 then
+  if N > 0 then
   begin
     FGrid.Row := Pick + 1;
   end;
   UpdateButtons;
 end;
 
+procedure TpgnConnectWindow.ShowOnly(AEngines: TpgnEngineSet);
+begin
+  FEngines := AEngines;
+  Fill(FSelectId);
+end;
+
 function TpgnConnectWindow.Current: Integer;
 begin
   Result := FGrid.Row - 1;
-  if (FStore.Count = 0) or (Result < 0) or (Result >= FStore.Count) then
+  if (Result < 0) or (Result > High(FRowStore)) then
   begin
     Result := -1;
+  end
+  else
+  begin
+    Result := FRowStore[Result];   // the store's index, not the row's
   end;
 end;
 
@@ -259,6 +289,10 @@ begin
   if FStore.Count = 0 then
   begin
     FNote.Caption := 'No saved connections yet: New... adds one.';
+  end
+  else if Length(FRowStore) = 0 then
+  begin
+    FNote.Caption := 'No saved connection of this kind yet: New... adds one.';
   end;
 end;
 

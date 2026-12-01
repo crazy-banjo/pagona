@@ -34,7 +34,7 @@ uses
   SynEdit, SynHighlighterSQL, SynEditMiscClasses, SynEditTypes, SynEditMarkupHighAll, SynEditMarkupBracket,
   pgnTypes, pgnAdapter, pgnConnections, pgnSettings, pgnQueryThread, pgnUsersScreen, pgnWhoCanScreen,
   pgnSqlSplit, pgnColors, pgnTheme, pgnResultGrid, pgnDbaLog, pgnKeymap, pgnExport, pgnErrorPos, StrUtils,
-  SynCompletion, SynEditKeyCmds, SynEditHighlighter, LCLType, pgnCompletion;
+  SynCompletion, SynEditKeyCmds, SynEditHighlighter, LCLType, pgnCompletion, pgnEditCmds;
 
 type
   TpgnZoomEvent = procedure(Sender: TObject; ADirection: Integer) of object;
@@ -46,7 +46,6 @@ type
     Returns nil if the user canceled or the connection failed. }
   TpgnConnectFunc = function(const AInfo: TpgnConnectionInfo): TpgnAdapter of object;
 
-  TpgnCommentMode = (cmToggle, cmComment, cmUncomment);
 
   { How a line in Messages is shown. The words always say it too
     ("ERROR: ...", "Cancel requested"); the style only makes it stand out. }
@@ -5610,158 +5609,10 @@ begin
   StateChanged;
 end;
 
-{ Comments or uncomments, with "-- ", every line the selection touches
-  (or the caret line). Comment always adds a level, Uncomment removes one,
-  Toggle uncomments when every non-blank line is already commented.
-  Blank lines inside a selection are left alone; a blank line on its own
-  (or an empty editor) gets "-- " with the caret after it. Done as one edit, so a single Undo reverses
-  it. "--" is a comment in every database Pagona talks to. }
+{ Comments or uncomments the lines the selection touches (pgnEditCmds). }
 procedure TpgnQueryTab.CommentLines(AMode: TpgnCommentMode);
-var
-  Y1, Y2, I, CaretX, CaretY, OldLen, IndentLen: Integer;
-  NewLines: TStringList;
-  AllCommented, AllBlank, Uncommenting, HadSelection: Boolean;
-  S, T, Indent: string;
 begin
-  HadSelection := FEditor.SelAvail;
-  CaretX := FEditor.LogicalCaretXY.X;
-  CaretY := FEditor.LogicalCaretXY.Y;
-  if FEditor.SelAvail then
-  begin
-    Y1 := FEditor.BlockBegin.Y;
-    Y2 := FEditor.BlockEnd.Y;
-    // a selection ending at column 1 doesn't include that line
-    if (FEditor.BlockEnd.X = 1) and (Y2 > Y1) then
-    begin
-      Dec(Y2);
-    end;
-  end
-  else
-  begin
-    Y1 := FEditor.CaretY;
-    Y2 := Y1;
-  end;
-  if FEditor.Lines.Count = 0 then
-  begin
-    // empty editor: commenting starts a comment line
-    if AMode <> cmUncomment then
-    begin
-      FEditor.InsertTextAtCaret('-- ');
-    end;
-    Exit;
-  end;
-  if (Y1 < 1) or (Y2 > FEditor.Lines.Count) then
-  begin
-    Exit;
-  end;
-
-  NewLines := TStringList.Create;
-  try
-    AllCommented := True;
-    AllBlank := True;
-    for I := Y1 to Y2 do
-    begin
-      S := FEditor.Lines[I - 1];
-      NewLines.Add(S);
-      T := TrimLeft(S);
-      if T <> '' then
-      begin
-        AllBlank := False;
-      end;
-      if (T <> '') and (Copy(T, 1, 2) <> '--') then
-      begin
-        AllCommented := False;
-      end;
-    end;
-
-    case AMode of
-      cmComment:
-        begin
-          Uncommenting := False;
-        end;
-      cmUncomment:
-        begin
-          Uncommenting := True;
-        end;
-    else
-      begin
-        Uncommenting := AllCommented and not AllBlank;
-      end;
-    end;
-
-    for I := 0 to NewLines.Count - 1 do
-    begin
-      S := NewLines[I];
-      T := TrimLeft(S);
-      if T = '' then
-      begin
-        // a blank line on its own gets a "-- " to type after; blank lines
-        // inside a selection of code stay blank
-        if AllBlank and not Uncommenting then
-        begin
-          NewLines[I] := S + '-- ';
-        end;
-        Continue;
-      end;
-      Indent := Copy(S, 1, Length(S) - Length(T));
-      if Uncommenting then
-      begin
-        if Copy(T, 1, 3) = '-- ' then
-        begin
-          NewLines[I] := Indent + Copy(T, 4, MaxInt);
-        end
-        else if Copy(T, 1, 2) = '--' then
-        begin
-          NewLines[I] := Indent + Copy(T, 3, MaxInt);
-        end;
-      end
-      else
-      begin
-        NewLines[I] := Indent + '-- ' + T;
-      end;
-    end;
-
-    // replace the whole lines as one edit, so a single Undo reverses it
-    FEditor.BlockBegin := Point(1, Y1);
-    FEditor.BlockEnd := Point(Length(FEditor.Lines[Y2 - 1]) + 1, Y2);
-    S := NewLines[0];
-    for I := 1 to NewLines.Count - 1 do
-    begin
-      S := S + LineEnding + NewLines[I];
-    end;
-    OldLen := Length(FEditor.Lines[CaretY - 1]);
-    IndentLen := Length(FEditor.Lines[CaretY - 1]) - Length(TrimLeft(FEditor.Lines[CaretY - 1]));
-    FEditor.SelText := S;
-    if HadSelection then
-    begin
-      // keep the lines selected, so the same key can undo the change
-      FEditor.BlockBegin := Point(1, Y1);
-      FEditor.BlockEnd := Point(Length(FEditor.Lines[Y2 - 1]) + 1, Y2);
-    end
-    else
-    begin
-      // no selection before, none after: the caret stays put, moved along
-      // with the text, so a stray Enter can't wipe the line
-      if AllBlank then
-      begin
-        // after the new "-- ", ready to type the comment
-        CaretX := Length(FEditor.Lines[CaretY - 1]) + 1;
-      end
-      else if CaretX > IndentLen + 1 then
-      begin
-        CaretX := CaretX + Length(FEditor.Lines[CaretY - 1]) - OldLen;
-      end;
-      if CaretX < 1 then
-      begin
-        CaretX := 1;
-      end;
-      FEditor.BlockBegin := Point(CaretX, CaretY);
-      FEditor.BlockEnd := Point(CaretX, CaretY);
-      FEditor.LogicalCaretXY := Point(CaretX, CaretY);
-    end;
-  finally
-    NewLines.Free;
-  end;
+  CommentEditorLines(FEditor, AMode);
 end;
 
 procedure TpgnQueryTab.ToggleComment;

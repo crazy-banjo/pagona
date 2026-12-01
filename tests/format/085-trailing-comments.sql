@@ -1,6 +1,5 @@
 --@ test: a comment after each column stays on its column's line
 --@ dialect: oracle
---@ known-issue: a comment after a column's comma moves to its own line, above the next column
 select 'H' line_type, -- Line type
        c.customer_id, -- Customer number
        null, -- Filler
